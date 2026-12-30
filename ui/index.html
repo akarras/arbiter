@@ -14,10 +14,10 @@
       <button id="open" type="button">Open file…</button>
       <button id="add" type="button">Add folder…</button>
     </div>
-    <input id="filter" type="search" placeholder="Filter by name" autocomplete="off">
+    <input id="filter" type="search" placeholder="Filter by name" aria-label="Filter by name" autocomplete="off">
     <p id="count" class="meta"></p>
   </header>
-  <ul id="list"></ul>
+  <ul id="list" role="listbox" aria-label="Replays" tabindex="0"></ul>
   <footer>
     <p class="meta">Folders</p>
     <pre id="roots"></pre>
@@ -26,7 +26,7 @@
 </aside>
 <main id="pane">
   <iframe id="chart" sandbox="allow-scripts" title="APM chart"></iframe>
-  <div id="status">Select a replay</div>
+  <div id="status" role="status"><p class="title">Select a replay</p><p>Pick one from the list, or use the up and down arrow keys.</p></div>
 </main>
 <script>
   if (!window.__TAURI__ && new URLSearchParams(location.search).get('mock') === '1') {

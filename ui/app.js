@@ -7,8 +7,7 @@
   const status = document.getElementById('status');
 
   if (!bridge) {
-    status.textContent = 'Tauri bridge unavailable';
-    status.hidden = false;
+    showStatus('Tauri bridge unavailable', 'error');
     return;
   }
 
@@ -26,9 +25,17 @@
   const fmtDate = s => s ? new Date(s * 1000).toLocaleString(undefined, {dateStyle: 'medium', timeStyle: 'short'}) : '';
   const fmtSize = n => Math.round(n / 1024) + ' KB';
 
-  function showStatus(text, isError) {
-    status.textContent = text;
-    status.classList.toggle('error', !!isError);
+  // The first line of `text` is the title, the rest is detail. `kind` is
+  // 'error', 'busy' or nothing.
+  function showStatus(text, kind) {
+    const [title, ...rest] = text.split('\n');
+    const head = document.createElement('p');
+    head.className = 'title';
+    head.textContent = title;
+    const detail = document.createElement('p');
+    detail.textContent = rest.join('\n');
+    status.replaceChildren(head, detail);
+    status.className = kind || '';
     status.hidden = false;
   }
 
@@ -41,7 +48,7 @@
   // small buffer) exist in the DOM, with spacer elements holding the rest of
   // the scroll height. Thousands of live rows made the WebView's layer large
   // enough to stall the compositor while the window moved.
-  const ROW = 48; // px, must match #list li height in app.css
+  const ROW = 52; // px, must match #list li height in app.css
   const BUFFER = 8;
   let filtered = [];
   let paintQueued = false;
@@ -49,10 +56,13 @@
   function makeRow(r) {
     const li = document.createElement('li');
     li.dataset.path = r.path;
+    li.title = r.name;
+    li.setAttribute('role', 'option');
+    li.setAttribute('aria-selected', r.path === selected);
     if (r.path === selected) li.classList.add('selected');
     const name = document.createElement('span');
     name.className = 'name';
-    name.textContent = r.name;
+    name.textContent = r.name.replace(/\.SC2Replay$/i, '');
     const info = document.createElement('span');
     info.className = 'info';
     info.textContent = r.info;
@@ -64,6 +74,7 @@
   function spacer(px) {
     const li = document.createElement('li');
     li.className = 'spacer';
+    li.setAttribute('role', 'presentation');
     li.style.height = px + 'px';
     return li;
   }
@@ -120,13 +131,13 @@
   }
 
   async function loadSelected(path) {
-    showStatus('Parsing…');
+    showStatus('Reading replay…', 'busy');
     frame.srcdoc = '';
     try {
       frame.srcdoc = await bridge.invoke('chart_html', {path});
       status.hidden = true;
     } catch (e) {
-      showStatus('Could not chart this replay.\n' + e, true);
+      showStatus('Could not chart this replay.\n' + e, 'error');
     }
   }
 
@@ -134,7 +145,11 @@
   // full render is a visible hitch on every click.
   function highlight(path) {
     selected = path;
-    for (const li of list.children) li.classList.toggle('selected', li.dataset.path === path);
+    for (const li of list.children) {
+      if (!li.dataset.path) continue;
+      li.classList.toggle('selected', li.dataset.path === path);
+      li.setAttribute('aria-selected', li.dataset.path === path);
+    }
   }
 
   function select(path) {

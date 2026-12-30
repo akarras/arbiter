@@ -30,7 +30,16 @@ let loadToken = 0;
 const fmtDate = ms => ms ? new Date(ms).toLocaleString(undefined, {dateStyle: 'medium', timeStyle: 'short'}) : '';
 const fmtSize = n => Math.round(n / 1024) + ' KB';
 
-function showStatus(text, isError) { status.textContent = text; status.classList.toggle('error', !!isError); status.hidden = false; }
+// The first line of `text` is the title, the rest is detail. `kind` is
+// 'error', 'busy' or nothing.
+function showStatus(text, kind) {
+  const [title, ...rest] = text.split('\n');
+  const head = document.createElement('p'); head.className = 'title'; head.textContent = title;
+  const detail = document.createElement('p'); detail.textContent = rest.join('\n');
+  status.replaceChildren(head, detail);
+  status.className = kind || '';
+  status.hidden = false;
+}
 function showWarning(text) { warning.textContent = text; warning.hidden = !text; }
 
 // ---- parser worker ------------------------------------------------------
@@ -41,7 +50,7 @@ function startWorker() {
     if (e.data.type === 'ready') { versionEl.textContent = 'v' + e.data.version; return; }
     if (e.data.type === 'init-error') {
       const msg = 'The parser could not load: ' + e.data.error;
-      showStatus(msg, true);
+      showStatus(msg, 'error');
       showWarning(msg);
       return;
     }
@@ -76,19 +85,22 @@ function parse(name, bytes) {
 startWorker();
 
 // ---- virtual list (same as the desktop app) ----------------------------
-const ROW = 48, BUFFER = 8;
+const ROW = 52, BUFFER = 8;
 let paintQueued = false, lastQuery = '';
 function makeRow(r) {
   const li = document.createElement('li');
   li.dataset.id = r.id;
+  li.title = r.name;
+  li.setAttribute('role', 'option');
+  li.setAttribute('aria-selected', r.id === selected);
   if (r.id === selected) li.classList.add('selected');
-  const name = document.createElement('span'); name.className = 'name'; name.textContent = r.name;
+  const name = document.createElement('span'); name.className = 'name'; name.textContent = r.name.replace(/\.SC2Replay$/i, '');
   const info = document.createElement('span'); info.className = 'info'; info.textContent = r.info;
   li.append(name, info);
   li.addEventListener('click', () => select(r.id));
   return li;
 }
-function spacer(px) { const li = document.createElement('li'); li.className = 'spacer'; li.style.height = px + 'px'; return li; }
+function spacer(px) { const li = document.createElement('li'); li.className = 'spacer'; li.setAttribute('role', 'presentation'); li.style.height = px + 'px'; return li; }
 function paint() {
   paintQueued = false;
   const first = Math.max(0, Math.floor(list.scrollTop / ROW) - BUFFER);
@@ -108,7 +120,14 @@ function render() {
   count.textContent = filtered.length === rows.length ? rows.length + ' replays' : filtered.length + ' of ' + rows.length + ' replays';
   paint();
 }
-function highlight(id) { selected = id; for (const li of list.children) li.classList.toggle('selected', li.dataset.id === id); }
+function highlight(id) {
+  selected = id;
+  for (const li of list.children) {
+    if (!li.dataset.id) continue;
+    li.classList.toggle('selected', li.dataset.id === id);
+    li.setAttribute('aria-selected', li.dataset.id === id);
+  }
+}
 list.addEventListener('scroll', schedulePaint);
 window.addEventListener('resize', schedulePaint);
 filter.addEventListener('input', render);
@@ -184,7 +203,7 @@ async function loadEntry(entry) {
   // Two quick selections can both be in flight; only the most recent one may
   // touch the DOM, or a slow first parse could clobber a faster second pick.
   const mine = ++loadToken;
-  showStatus('Parsing ' + entry.name + '…');
+  showStatus('Reading replay…\n' + entry.name, 'busy');
   frame.srcdoc = '';
   try {
     const bytes = await entry.bytes();
@@ -194,7 +213,7 @@ async function loadEntry(entry) {
     status.hidden = true;
   } catch (e) {
     if (mine !== loadToken) return;
-    showStatus('Could not chart this replay.\n' + e.message, true);
+    showStatus('Could not chart this replay.\n' + e.message, 'error');
   }
 }
 

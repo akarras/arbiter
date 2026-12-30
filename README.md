@@ -4,7 +4,18 @@ Arbiter analyzes StarCraft II replays (`.SC2Replay` files) and renders
 per-player charts and breakdowns: APM matched to the number the game itself
 reports, income, army value, supply blocks, worker count, unspent resources,
 losses, a per-player input breakdown, and EPM (effective actions per
-minute).
+minute). An interactive map plays the match back.
+
+![Arbiter showing a replay list beside one match's player summary and APM chart](docs/images/app.png)
+
+Play the match back on the map, or click any chart to jump to that moment:
+
+![Map viewer showing every player's buildings and units partway through a match](docs/images/map.png)
+
+Pick any player to see where their actions go, how much of their APM is
+effective, and when they were supply blocked:
+
+![Player detail chart: APM stacked by input kind, with EPM and supply blocks](docs/images/player-detail.png)
 
 ## Ways to use it
 
@@ -66,6 +77,14 @@ within a few percent. EPM (effective APM) filters out some of that noise —
 for example, repeated commands of the same kind issued in quick succession —
 using a documented heuristic rather than the game's own count, since the
 game does not expose one.
+
+## What the map shows
+
+Replays do not contain the map's terrain, so the viewer draws resources,
+buildings, and units on a plain field. They also only record a unit's
+position when it appears, when it dies, and about every 11 seconds while it
+is in combat. Between those points Arbiter estimates where the unit was and
+draws it faded.
 
 ## Design docs
 

@@ -1,6 +1,7 @@
 //! Loads a .SC2Replay and reduces it to players and countable actions.
 //! This is the only module that knows about the `s2protocol` crate.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -8,6 +9,9 @@ use s2protocol::details::PlayerLobbyDetails;
 use s2protocol::game_events::ReplayGameEvent;
 use s2protocol::init_data::InitData;
 use s2protocol::tracker_events::{PlayerStatsEvent, ReplayTrackerEvent, TrackerEvent};
+
+use crate::apm::loops_to_secs;
+use crate::map_view::{MapData, MapUnit, Resource, UnitClass, UnitEnd};
 
 /// Blizzard's `GameDescription.game_speed` value for "Faster", the only
 /// speed at which `apm::LOOPS_PER_SECOND` (22.4) is the correct loop rate.
@@ -88,6 +92,8 @@ pub struct Replay {
     /// Tracker samples in loop order for kept players; empty when the
     /// replay has no tracker stream.
     pub stats: Vec<StatsSample>,
+    /// Where units and resources were; empty without a tracker stream.
+    pub map_data: MapData,
 }
 
 pub fn load(path: &Path) -> Result<Replay> {
@@ -181,7 +187,8 @@ pub fn load_bytes(name: &str, bytes: &[u8]) -> Result<Replay> {
         );
     }
     let stats = stats_from_tracker_events(&tracker_events, &players);
-    Ok(Replay { map, duration_loops: game_loop, players, actions, game_duration_secs, stats })
+    let map_data = map_from_tracker_events(&tracker_events, &players, game_loop);
+    Ok(Replay { map, duration_loops: game_loop, players, actions, game_duration_secs, stats, map_data })
 }
 
 /// Joins the replay's `Details` sector to `init`'s lobby slots, replicating
@@ -283,6 +290,138 @@ fn stats_from_tracker_events(events: &[TrackerEvent], players: &[Player]) -> Vec
     out
 }
 
+/// Tracker entries that are not units a player would recognise: UI beacons,
+/// effect dummies, eggs and larvae, and swarms of timed summons.
+fn is_noise(name: &str) -> bool {
+    const PREFIXES: [&str; 6] = ["Beacon", "Broodling", "Locust", "ParasiticBomb", "Larva", "Egg"];
+    const NAMES: [&str; 7] = ["Interceptor", "InvisibleTargetDummy", "KD8Charge", "Nuke", "AdeptPhaseShift", "DisruptorPhased", "ForceField"];
+    PREFIXES.iter().any(|p| name.starts_with(p)) || NAMES.contains(&name)
+}
+
+/// `placed` is whether the unit started as a `UnitInit`, which buildings do.
+/// So do units that warp in, and a player's first town hall does not.
+fn unit_class(name: &str, placed: bool) -> UnitClass {
+    const WARPED_IN: [&str; 7] = ["Zealot", "Stalker", "Sentry", "Adept", "HighTemplar", "DarkTemplar", "Archon"];
+    match name {
+        "Probe" | "SCV" | "Drone" | "MULE" => UnitClass::Worker,
+        "Overlord" => UnitClass::Supply,
+        "Nexus" | "CommandCenter" | "Hatchery" | "AutoTurret" => UnitClass::Building,
+        _ if placed && !WARPED_IN.contains(&name) => UnitClass::Building,
+        _ => UnitClass::Army,
+    }
+}
+
+/// `SiegeTankSieged` to `Siege Tank Sieged`; the `MP` some names carry is
+/// Blizzard's multiplayer marker, not part of the unit's name.
+fn display_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    let mut after_lower = false;
+    for c in raw.replace("MP", "").chars() {
+        if c.is_uppercase() && after_lower {
+            out.push(' ');
+        }
+        after_lower = c.is_lowercase();
+        out.push(c);
+    }
+    out
+}
+
+/// Follows every unit of the kept players from birth to death.
+fn map_from_tracker_events(events: &[TrackerEvent], players: &[Player], duration_loops: i64) -> MapData {
+    let mut map = MapData::default();
+    // Tag index -> position in `map.units` / `map.resources`. The game
+    // reuses an index once its unit is gone, so the newest holder wins.
+    let mut live: HashMap<u32, usize> = HashMap::new();
+    let mut live_resources: HashMap<u32, usize> = HashMap::new();
+    let player_index = |id: u8| players.iter().position(|p| p.player_id == id);
+    let mut game_loop = 0i64;
+    for ev in events {
+        game_loop += i64::from(ev.delta);
+        let secs = loops_to_secs(game_loop);
+        let (tag, name, control, x, y, placed) = match &ev.event {
+            ReplayTrackerEvent::UnitBorn(u) => (u.unit_tag_index, &u.unit_type_name, u.control_player_id, u.x, u.y, false),
+            ReplayTrackerEvent::UnitInit(u) => (u.unit_tag_index, &u.unit_type_name, u.control_player_id, u.x, u.y, true),
+            ReplayTrackerEvent::UnitPosition(u) => {
+                for p in u.clone().to_unit_positions_vec() {
+                    if let Some(&i) = live.get(&p.tag) {
+                        // The crate multiplies these by 4; births and deaths
+                        // are in plain cells.
+                        map.units[i].track.push((secs, p.x / 4, p.y / 4));
+                    }
+                }
+                continue;
+            }
+            ReplayTrackerEvent::UnitDied(u) => {
+                if let Some(i) = live.remove(&u.unit_tag_index) {
+                    let unit = &mut map.units[i];
+                    unit.end = if u.killer_player_id.is_some() { UnitEnd::Killed } else { UnitEnd::Gone };
+                    unit.end_secs = secs;
+                    unit.track.push((secs, i32::from(u.x), i32::from(u.y)));
+                }
+                if let Some(i) = live_resources.remove(&u.unit_tag_index) {
+                    map.resources[i].gone_secs = Some(secs);
+                }
+                continue;
+            }
+            ReplayTrackerEvent::UnitTypeChange(u) => {
+                if let Some(&i) = live.get(&u.unit_tag_index) {
+                    map.units[i].names.push((secs, display_name(&u.unit_type_name)));
+                }
+                continue;
+            }
+            ReplayTrackerEvent::UnitOwnerChange(u) => {
+                // End the old owner's unit and start the new owner's from
+                // the last known position.
+                if let Some(i) = live.remove(&u.unit_tag_index) {
+                    let old = &mut map.units[i];
+                    old.end = UnitEnd::Gone;
+                    old.end_secs = secs;
+                    if let (Some(player), Some(&(_, x, y)), Some((_, name))) = (player_index(u.control_player_id), old.track.last(), old.names.last()) {
+                        let taken = MapUnit {
+                            player,
+                            class: old.class,
+                            names: vec![(secs, name.clone())],
+                            end: UnitEnd::Alive,
+                            end_secs: 0.0,
+                            track: vec![(secs, x, y)],
+                        };
+                        live.insert(u.unit_tag_index, map.units.len());
+                        map.units.push(taken);
+                    }
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        live.remove(&tag);
+        live_resources.remove(&tag);
+        let (x, y) = (i32::from(x), i32::from(y));
+        if control == 0 {
+            let gas = name.contains("Geyser");
+            if gas || name.contains("MineralField") {
+                live_resources.insert(tag, map.resources.len());
+                map.resources.push(Resource { gas, x, y, gone_secs: None });
+            }
+        } else if let Some(player) = player_index(control)
+            && !is_noise(name)
+        {
+            live.insert(tag, map.units.len());
+            map.units.push(MapUnit {
+                player,
+                class: unit_class(name, placed),
+                names: vec![(secs, display_name(name))],
+                end: UnitEnd::Alive,
+                end_secs: 0.0,
+                track: vec![(secs, x, y)],
+            });
+        }
+    }
+    for unit in map.units.iter_mut().filter(|u| u.end == UnitEnd::Alive) {
+        unit.end_secs = loops_to_secs(duration_loops);
+    }
+    map
+}
+
 /// Pure mapping from one tracker `PlayerStats` event to a `StatsSample`.
 fn sample_from(game_loop: i64, ev: &PlayerStatsEvent) -> StatsSample {
     let st = &ev.stats;
@@ -378,6 +517,82 @@ mod tests {
     fn trigger_events_have_no_kind() {
         let ev = ReplayGameEvent::TriggerKeyPressed(GameSTriggerKeyPressedEvent { m_key: 0, m_flags: 0 });
         assert_eq!(action_kind(&ev), None);
+    }
+
+    fn map_player(player_id: u8) -> Player {
+        Player { user_id: 0, name: "Bob".into(), race: "Terran".into(), team: 0, result: String::new(), game_apm: None, last_event_loop: 0, player_id }
+    }
+
+    fn born(delta: u32, tag: u32, name: &str, player: u8, x: u8, y: u8) -> TrackerEvent {
+        let event = ReplayTrackerEvent::UnitBorn(s2protocol::tracker_events::UnitBornEvent {
+            unit_tag_index: tag,
+            unit_tag_recycle: 1,
+            unit_type_name: name.into(),
+            control_player_id: player,
+            upkeep_player_id: player,
+            x,
+            y,
+            creator_unit_tag_index: None,
+            creator_unit_tag_recycle: None,
+            creator_ability_name: None,
+        });
+        TrackerEvent { delta, event }
+    }
+
+    fn died(delta: u32, tag: u32, killer: Option<u8>, x: u8, y: u8) -> TrackerEvent {
+        let event = ReplayTrackerEvent::UnitDied(s2protocol::tracker_events::UnitDiedEvent {
+            unit_tag_index: tag,
+            unit_tag_recycle: 1,
+            killer_player_id: killer,
+            x,
+            y,
+            killer_unit_tag_index: None,
+            killer_unit_tag_recycle: None,
+        });
+        TrackerEvent { delta, event }
+    }
+
+    #[test]
+    fn units_are_tracked_from_birth_through_sightings_to_death() {
+        let positions = s2protocol::tracker_events::UnitPositionsEvent { first_unit_index: 5, items: vec![2, 30, 40] };
+        let events = [
+            born(0, 7, "Marine", 3, 10, 20),
+            TrackerEvent { delta: 224, event: ReplayTrackerEvent::UnitPosition(positions) },
+            died(224, 7, Some(1), 50, 60),
+        ];
+        let map = map_from_tracker_events(&events, &[map_player(3)], 1000);
+        assert_eq!(map.units.len(), 1);
+        assert_eq!(map.units[0].track, vec![(0.0, 10, 20), (10.0, 30, 40), (20.0, 50, 60)]);
+        assert_eq!(map.units[0].end, UnitEnd::Killed);
+    }
+
+    #[test]
+    fn a_reused_tag_starts_a_new_unit() {
+        let events = [born(0, 7, "Drone", 1, 1, 1), died(224, 7, None, 1, 1), born(224, 7, "Hydralisk", 1, 9, 9)];
+        let map = map_from_tracker_events(&events, &[map_player(1)], 672);
+        assert_eq!(map.units.iter().map(|u| u.end).collect::<Vec<_>>(), vec![UnitEnd::Gone, UnitEnd::Alive]);
+        assert_eq!(map.units[1].track, vec![(20.0, 9, 9)]);
+        assert!((map.units[1].end_secs - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn neutral_and_noise_entries_are_not_units() {
+        let events = [born(0, 1, "RichMineralField750", 0, 5, 5), born(0, 2, "XelNagaTower", 0, 6, 6), born(0, 3, "Larva", 1, 7, 7), born(0, 4, "SCV", 9, 8, 8)];
+        let map = map_from_tracker_events(&events, &[map_player(1)], 100);
+        assert!(map.units.is_empty());
+        assert_eq!(map.resources, vec![Resource { gas: false, x: 5, y: 5, gone_secs: None }]);
+    }
+
+    #[test]
+    fn unit_classes_and_names() {
+        assert_eq!(unit_class("Barracks", true), UnitClass::Building);
+        assert_eq!(unit_class("Zealot", true), UnitClass::Army);
+        assert_eq!(unit_class("Nexus", false), UnitClass::Building);
+        assert_eq!(unit_class("SCV", false), UnitClass::Worker);
+        assert_eq!(unit_class("Overlord", false), UnitClass::Supply);
+        assert_eq!(display_name("SiegeTankSieged"), "Siege Tank Sieged");
+        assert_eq!(display_name("LurkerMPBurrowed"), "Lurker Burrowed");
+        assert_eq!(display_name("SCV"), "SCV");
     }
 
     #[test]
