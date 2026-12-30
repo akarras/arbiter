@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use crate::apm::Point;
 use crate::chart_assets::{CHART_CSS, JS};
-use crate::theme;
+use crate::{map_view, theme};
 
 pub enum PanelKind {
     Lines,
@@ -49,6 +49,7 @@ pub struct Chart {
     pub players: Vec<PlayerLegend>,
     pub panels: Vec<Panel>,
     pub details: Vec<Detail>,
+    pub map_data: map_view::MapData,
 }
 
 pub fn escape_html(s: &str) -> String {
@@ -100,55 +101,116 @@ pub fn render(chart: &Chart) -> String {
     let mut html = String::new();
     html.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     html.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
-    let _ = write!(html, "<title>{}</title>\n<style>{}{}</style>\n</head>\n<body>\n", escape_html(&chart.title), theme::CSS, CHART_CSS);
+    let _ = write!(html, "<title>{}</title>\n<style>{}{}{}</style>\n</head>\n<body>\n", escape_html(&chart.title), theme::CSS, CHART_CSS, map_view::CSS);
     html.push_str("<main class=\"viz-root\">\n<header>\n");
     let _ = writeln!(html, "<h1>{}</h1>", escape_html(&chart.map));
     let _ = writeln!(
         html,
-        "<p class=\"meta\">Match length {} &middot; {} players &middot; drag to zoom, double-click to reset</p>\n</header>",
+        "<p class=\"meta\">{} match &middot; {} players<span class=\"hint\"> &middot; Drag across any chart to zoom in on that time</span></p>\n</header>",
         fmt_time(chart.duration_secs),
         chart.players.len()
     );
     render_legend(&mut html, chart);
+    html.push_str("<div class=\"panels\">\n");
     for panel in &chart.panels {
         render_panel(&mut html, panel);
+        // Right under APM, so clicking that chart moves a map still in view.
+        if panel.id == "apm" {
+            let names: Vec<&str> = chart.players.iter().map(|p| p.name.as_str()).collect();
+            map_view::render(&mut html, &chart.map_data, &names);
+        }
     }
     render_detail(&mut html, chart);
+    html.push_str("</div>\n<button id=\"zoom\" type=\"button\" hidden></button>\n");
     html.push_str("</main>\n");
     let _ = writeln!(html, "<script id=\"data\" type=\"application/json\">{}</script>", render_json(chart));
-    let _ = write!(html, "<script>{}</script>\n</body>\n</html>\n", JS);
+    let _ = write!(html, "<script>{}{}</script>\n</body>\n</html>\n", JS, map_view::JS);
     html
 }
 
+/// One summary card per player. The tracker-derived figures are left out for
+/// replays that carry no tracker events, rather than shown as zero.
 fn render_legend(html: &mut String, chart: &Chart) {
-    html.push_str("<ul class=\"legend\">\n");
+    // More than four cards would push the charts off the first screen, so
+    // larger games get one row per player instead (see `.compact`).
+    html.push_str(if chart.players.len() > 4 { "<ul class=\"legend compact\">\n" } else { "<ul class=\"legend\">\n" });
     for (i, p) in chart.players.iter().enumerate() {
-        let game = match p.game_apm {
-            Some(g) => format!(" &middot; game says {g:.0}"),
-            None => String::new(),
+        let class = match p.result.as_str() {
+            "Win" => " win",
+            "Loss" => " loss",
+            _ => "",
         };
-        let _ = writeln!(
+        let _ = write!(
             html,
-            "<li><span class=\"swatch\" style=\"background:var(--series-{})\"></span><span class=\"name\">{}</span><span class=\"sub\">{} &middot; {} &middot; {:.0} APM{}</span></li>",
+            "<li><div class=\"who\"><span class=\"swatch\" style=\"background:var(--series-{})\"></span><span class=\"name\" title=\"{1}\">{1}</span><span class=\"race\">{2}</span>",
             i % 8 + 1,
             escape_html(&p.name),
-            escape_html(&p.race),
-            escape_html(&p.result),
-            p.average,
-            game
+            escape_html(&p.race)
         );
+        if !p.result.is_empty() {
+            let _ = write!(html, "<span class=\"result{}\">{}</span>", class, escape_html(&p.result));
+        }
+        html.push_str("</div><dl class=\"stats\">");
+        render_stat(html, 1, "Average APM", &format!("{:.0}", p.average));
+        if let Some(g) = p.game_apm {
+            render_stat(html, 2, "In-game APM", &format!("{g:.0}"));
+        }
+        if let Some(v) = peak(chart, "workers", i) {
+            render_stat(html, 3, "Peak workers", &fmt_thousands(v));
+        }
+        if let Some(v) = peak(chart, "army", i) {
+            render_stat(html, 4, "Peak army value", &fmt_thousands(v));
+            if let Some(d) = chart.details.iter().find(|d| d.player == i) {
+                render_stat(html, 5, "Supply blocked", &fmt_time(d.blocks.iter().map(|(a, b)| b - a).sum()));
+            }
+        }
+        html.push_str("</dl></li>\n");
     }
     html.push_str("</ul>\n");
+}
+
+/// `column` keeps a figure in its own column of the compact layout even when
+/// another player lacks one of the earlier figures.
+fn render_stat(html: &mut String, column: usize, label: &str, value: &str) {
+    let _ = write!(html, "<div style=\"--col:{column}\"><dt>{label}</dt><dd>{value}</dd></div>");
+}
+
+/// Highest sample of `player` in the panel called `id`, if it has any.
+fn peak(chart: &Chart, id: &str, player: usize) -> Option<f64> {
+    let panel = chart.panels.iter().find(|p| p.id == id)?;
+    let series = panel.series.iter().find(|s| s.player == player)?;
+    series.points.iter().map(|p| p.value).reduce(f64::max)
+}
+
+/// Rounds to a whole number and groups the digits: `12345.6` is `12,346`.
+fn fmt_thousands(v: f64) -> String {
+    let digits = format!("{:.0}", v.max(0.0));
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn render_panel(html: &mut String, panel: &Panel) {
     let has_points = panel.series.iter().any(|s| !s.points.is_empty());
     let _ = writeln!(html, "<section class=\"panel\" id=\"panel-{}\">", escape_html(&panel.id));
-    let _ = writeln!(html, "<div class=\"head\"><h2>{}</h2><p class=\"unit\">{}</p></div>", escape_html(&panel.title), escape_html(&panel.unit));
+    let _ = writeln!(html, "<div class=\"head\"><div class=\"titles\"><h2>{}</h2><p class=\"unit\">{}</p></div>", escape_html(&panel.title), escape_html(&panel.unit));
+    if panel.series.len() > 1 {
+        html.push_str("<ul class=\"klegend\">");
+        for s in &panel.series {
+            let _ = write!(html, "<li><span class=\"swatch key\" style=\"background:var(--series-{})\"></span>{}</li>", s.player % 8 + 1, escape_html(&s.label));
+        }
+        html.push_str("</ul>");
+    }
+    html.push_str("</div>\n");
     if has_points {
         let _ = writeln!(
             html,
-            "<div class=\"plot\"><svg id=\"svg-{0}\" viewBox=\"0 0 960 260\" role=\"img\" aria-label=\"{1}\"></svg><div id=\"tip-{0}\" class=\"tooltip\" hidden></div></div>",
+            "<div class=\"plot\"><svg id=\"svg-{0}\" role=\"img\" aria-label=\"{1}\"></svg><div id=\"tip-{0}\" class=\"tooltip\" hidden></div></div>",
             escape_html(&panel.id),
             escape_html(&panel.title)
         );
@@ -163,19 +225,19 @@ fn render_detail(html: &mut String, chart: &Chart) {
     if chart.details.is_empty() {
         return;
     }
-    html.push_str("<section class=\"panel\" id=\"panel-detail\">\n<div class=\"head\"><h2>Player detail</h2><p class=\"unit\">APM by input kind, EPM (dashed), supply blocks (shaded)</p>");
-    html.push_str("<select id=\"detail-player\">");
+    html.push_str("<section class=\"panel\" id=\"panel-detail\">\n<div class=\"head\"><div class=\"titles\"><h2>Player detail</h2><p class=\"unit\">actions per minute by input kind</p></div>");
+    html.push_str("<select id=\"detail-player\" aria-label=\"Player\">");
     for d in &chart.details {
         let name = chart.players.get(d.player).map(|p| p.name.as_str()).unwrap_or("?");
         let _ = write!(html, "<option value=\"{}\">{}</option>", d.player, escape_html(name));
     }
     html.push_str("</select></div>\n");
-    html.push_str("<div class=\"plot\"><svg id=\"svg-detail\" viewBox=\"0 0 960 260\" role=\"img\" aria-label=\"Player detail\"></svg><div id=\"tip-detail\" class=\"tooltip\" hidden></div></div>\n");
+    html.push_str("<div class=\"plot\"><svg id=\"svg-detail\" role=\"img\" aria-label=\"Player detail\"></svg><div id=\"tip-detail\" class=\"tooltip\" hidden></div></div>\n");
     html.push_str("<ul class=\"klegend\">");
     for (i, label) in crate::metrics::KIND_LABELS.iter().enumerate() {
         let _ = write!(html, "<li><span class=\"swatch\" style=\"background:var(--series-{})\"></span>{}</li>", i + 1, escape_html(label));
     }
-    html.push_str("<li><span class=\"swatch\" style=\"background:var(--text-2)\"></span>EPM</li></ul>\n</section>\n");
+    html.push_str("<li><span class=\"swatch dash\"></span>EPM</li><li><span class=\"swatch shade\"></span>Supply blocked</li></ul>\n</section>\n");
 }
 
 /// Rows follow the sorted union of every series' sample times (deduplicated
@@ -186,7 +248,7 @@ fn render_detail(html: &mut String, chart: &Chart) {
 /// than half the series' own median sample spacing.
 fn render_table(html: &mut String, series: &[PanelSeries]) {
     let times = merged_times(series);
-    html.push_str("<details class=\"table\">\n<summary>Data table</summary>\n<table>\n<tr><th>Time</th>");
+    html.push_str("<details class=\"table\">\n<summary>Data table</summary>\n<div class=\"scroll\"><table>\n<tr><th>Time</th>");
     for s in series {
         let _ = write!(html, "<th>{}</th>", escape_html(&s.label));
     }
@@ -204,7 +266,7 @@ fn render_table(html: &mut String, series: &[PanelSeries]) {
         }
         html.push_str("</tr>\n");
     }
-    html.push_str("</table>\n</details>\n");
+    html.push_str("</table></div>\n</details>\n");
 }
 
 /// Sorted union of every series' sample times, deduplicated within 0.05 s.
@@ -326,6 +388,7 @@ mod tests {
             players: players.into_iter().map(legend).collect(),
             panels,
             details,
+            map_data: Default::default(),
         }
     }
 
@@ -451,7 +514,7 @@ mod tests {
             Detail { player: 1, breakdown: vec![], epm: vec![], blocks: vec![] },
         ]);
         let html = render(&c);
-        assert!(html.contains(r#"<select id="detail-player">"#));
+        assert!(html.contains(r#"<select id="detail-player" aria-label="Player">"#));
         assert_eq!(html.matches("<option value=").count(), 2);
         assert!(html.contains(r#"<option value="1">Ann</option>"#));
     }
@@ -460,10 +523,32 @@ mod tests {
     fn legend_shows_race_result_average_and_game_apm() {
         let mut l = legend("Bob");
         l.game_apm = Some(61.4);
-        let c = Chart { title: "APM".to_string(), map: "M".to_string(), duration_secs: 1.0, players: vec![l], panels: vec![], details: vec![] };
+        let c = Chart { title: "APM".to_string(), map: "M".to_string(), duration_secs: 1.0, players: vec![l], panels: vec![], details: vec![], map_data: Default::default() };
         let html = render(&c);
-        assert!(html.contains("Zerg &middot; Win &middot; 123 APM &middot; game says 61"));
+        assert!(html.contains("<span class=\"race\">Zerg</span><span class=\"result win\">Win</span>"));
+        assert!(html.contains("<dt>Average APM</dt><dd>123</dd>"));
+        assert!(html.contains("<dt>In-game APM</dt><dd>61</dd>"));
+        assert!(!html.contains("Supply blocked</dt>"), "no tracker data, so no tracker figures");
         assert!(html.contains("--series-1"));
+    }
+
+    #[test]
+    fn legend_summarises_tracker_figures() {
+        let c = chart(
+            vec!["Bob"],
+            vec![panel("workers", vec![(0, "Bob", pts(&[12.0, 66.0, 40.0]))]), panel("army", vec![(0, "Bob", pts(&[0.0, 12345.0]))])],
+            vec![Detail { player: 0, breakdown: vec![], epm: vec![], blocks: vec![(5.0, 10.0), (60.0, 80.0)] }],
+        );
+        let html = render(&c);
+        assert!(html.contains("<dt>Peak workers</dt><dd>66</dd>"));
+        assert!(html.contains("<dt>Peak army value</dt><dd>12,345</dd>"));
+        assert!(html.contains("<dt>Supply blocked</dt><dd>0:25</dd>"));
+    }
+
+    #[test]
+    fn games_with_more_than_four_players_use_the_compact_summary() {
+        assert!(render(&chart(vec!["a", "b", "c", "d"], vec![], vec![])).contains("<ul class=\"legend\">"));
+        assert!(render(&chart(vec!["a", "b", "c", "d", "e"], vec![], vec![])).contains("<ul class=\"legend compact\">"));
     }
 
     #[test]

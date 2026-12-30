@@ -17,10 +17,10 @@
     </div>
     <input id="dir-input" type="file" webkitdirectory multiple hidden>
     <input id="file-input" type="file" accept=".SC2Replay" hidden>
-    <input id="filter" type="search" placeholder="Filter by name" autocomplete="off">
+    <input id="filter" type="search" placeholder="Filter by name" aria-label="Filter by name" autocomplete="off">
     <p id="count" class="meta"></p>
   </header>
-  <ul id="list"></ul>
+  <ul id="list" role="listbox" aria-label="Replays" tabindex="0"></ul>
   <footer>
     <p id="source" class="meta">No folder chosen.</p>
     <p id="warning" class="meta warning" hidden></p>
@@ -29,7 +29,7 @@
 </aside>
 <main id="pane">
   <iframe id="chart" sandbox="allow-scripts" title="Replay charts"></iframe>
-  <div id="status">Choose your StarCraft II replay folder to begin.</div>
+  <div id="status" role="status"><p class="title">Choose your StarCraft II replay folder</p><p>Use “Choose folder…” to list every replay in it, or “Open file…” for just one.</p></div>
 </main>
 <script type="module" src="app.js"></script>
 </body>

@@ -86,6 +86,7 @@ fn build(replay: &replay::Replay) -> String {
         players,
         panels,
         details,
+        map_data: replay.map_data.clone(),
     })
 }
 

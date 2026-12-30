@@ -1,6 +1,7 @@
 pub mod apm;
 pub mod chart;
 pub mod chart_assets;
+pub mod map_view;
 pub mod metrics;
 pub mod pipeline;
 pub mod replay;
